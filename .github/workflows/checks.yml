@@ -26,5 +26,8 @@ jobs:
         run: cargo fmt --check
       - name: Cargo test
         run: cargo test ${{ matrix.cargo_args }}
+      - name: Test C bindings
+        if: matrix.features == 'no features'
+        run: cargo test --manifest-path radix_spline_c/Cargo.toml
       - name: Clippy
         run: cargo clippy ${{ matrix.cargo_args }} --all-targets -- -D warnings

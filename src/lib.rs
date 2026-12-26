@@ -9,6 +9,7 @@ extern crate std;
 use alloc::boxed::Box;
 use alloc::{vec, vec::Vec};
 use core::fmt::Debug;
+use core::num::NonZeroU64;
 use core::ops::Range;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -43,6 +44,12 @@ where
     K: Key,
 {
     /// Start building the RadixSpline given the minimum and maximum key values for the dataset.
+    /// For nonempty input, the first and last keys must match the supplied bounds.
+    /// Keys may repeat.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `min_key >= max_key`.
     pub fn builder(min_key: K, max_key: K) -> RadixSplineBuilder<K> {
         RadixSplineBuilder::new(min_key, max_key)
     }
@@ -93,25 +100,42 @@ where
         }
     }
 
-    /// Given a point output a range which contains that value.
+    /// Returns a search range of at most `2 * max_error + 2` indices.
+    /// If the key is present, the range contains at least one occurrence.
+    /// An empty spline returns `0..0` for every key.
     pub fn find(&self, key: K) -> Range<usize> {
-        let est_pos = self.estimated_position(key);
-        let begin = (est_pos - self.max_error).max(0.0) as usize;
-        let end = ((est_pos + self.max_error) as usize + 2).min(self.current_key_count);
-        begin..end
+        if self.current_key_count == 0 {
+            return 0..0;
+        }
+
+        // Round once. Adding and subtracting the error in floating point can
+        // round opposite ends of the same interval in different directions.
+        search_range(
+            self.estimated_position(key) as usize,
+            self.max_error as usize,
+            self.current_key_count,
+        )
     }
+}
+
+fn search_range(position: usize, max_error: usize, key_count: usize) -> Range<usize> {
+    let begin = position.saturating_sub(max_error);
+    // The end is exclusive and the estimate was rounded down.
+    let end = position
+        .saturating_add(max_error)
+        .saturating_add(2)
+        .min(key_count);
+    begin..end
 }
 
 /// Fluent builder API for the `RadixSpline`.
 pub struct RadixSplineBuilder<Key> {
     min_key: Key,
     max_key: Key,
-    radix_bits: u64,
     shift_bits: usize,
     max_error: f64,
 
-    previous_key: Key,
-    previous_position: u64,
+    // Each distinct key is fitted at its first occurrence, including the final endpoint.
     previous_point: (Key, f64),
     previous_prefix: usize,
 
@@ -127,10 +151,14 @@ impl<K> RadixSplineBuilder<K>
 where
     K: Key,
 {
-    /// Create a new builder.
+    /// Equivalent to [`RadixSpline::builder`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `min_key >= max_key`.
     pub fn new(min_key: K, max_key: K) -> Self {
         assert!(min_key < max_key);
-        let radix_bits = 18;
+        let radix_bits = NonZeroU64::new(18).expect("default radix width is nonzero");
         let shift_bits = num_shift_bits(max_key - min_key, radix_bits);
         let radix_table_capacity = ((max_key - min_key) >> shift_bits)
             .to_usize()
@@ -139,9 +167,8 @@ where
         Self {
             min_key,
             max_key,
-            previous_key: min_key,
+            previous_point: (min_key, 0.0),
             previous_prefix: 0,
-            radix_bits,
             shift_bits,
             max_error: 32.0,
             radix_table: vec![0; radix_table_capacity],
@@ -150,12 +177,10 @@ where
             distinct_key_count: 0,
             upper_limit: (K::zero(), 0.0),
             lower_limit: (K::zero(), 0.0),
-            previous_point: (K::zero(), 0.0),
-            previous_position: 0,
         }
     }
 
-    /// Change the max error corridor for the spline.
+    /// Change the max error corridor for the spline. The default is 32.
     ///
     /// # Panics
     ///
@@ -168,16 +193,16 @@ where
         self
     }
 
-    /// Number of bits to use for keys in the radix table.
+    /// Number of bits to use for keys in the radix table. The default is 18.
+    /// A zero width would require shifting a full-width key by its entire bit width.
     ///
     /// # Panics
     ///
     /// This value cannot be changed after data has started to be input into the spline.
-    pub fn radix_bits(&mut self, radix_bits: u64) -> &mut Self {
+    pub fn radix_bits(&mut self, radix_bits: NonZeroU64) -> &mut Self {
         if self.current_key_count > 0 {
             panic!("Cannot change radix key after construction has started");
         }
-        self.radix_bits = radix_bits;
         self.shift_bits = num_shift_bits(self.max_key - self.min_key, radix_bits);
         let radix_table_capacity = ((self.max_key - self.min_key) >> self.shift_bits)
             .to_usize()
@@ -190,9 +215,9 @@ where
     ///
     /// # Panics
     ///
-    /// The follow constraints must be met for each key or the builder will panic:
+    /// The following constraints must be met for each key or the builder will panic:
     ///
-    /// 1. Data must be sorted in ascending order
+    /// 1. Keys must be in non-decreasing order, including across calls
     /// 2. No element must be less than the minimum key value
     /// 3. No element must be greater than the maximum key value
     pub fn add_keys(&mut self, it: impl Iterator<Item = K>) -> &mut Self {
@@ -206,23 +231,18 @@ where
     ///
     /// # Panics
     ///
-    /// The follow constraints must be met or the builder will panic:
+    /// The following constraints must be met or the builder will panic:
     ///
-    /// 1. Data must be sorted in ascending order
+    /// 1. The key must be greater than or equal to the previous key
     /// 2. No element must be less than the minimum key value
     /// 3. No element must be greater than the maximum key value
     pub fn add_key(&mut self, key: K) -> &mut Self {
         assert!(key >= self.min_key);
         assert!(key <= self.max_key);
-        assert!(key >= self.previous_key);
+        assert!(key >= self.previous_point.0);
 
-        let position = self.current_key_count;
-
-        self.maybe_add_key_to_spline(key, position as f64);
-
-        self.previous_key = key;
+        self.maybe_add_key_to_spline(key, self.current_key_count as f64);
         self.current_key_count += 1;
-        self.previous_position = position as u64;
 
         self
     }
@@ -235,7 +255,7 @@ where
             self.previous_point = (key, position);
             return;
         }
-        if key == self.previous_key {
+        if key == self.previous_point.0 {
             // Nothing to do, the key is the same on the curve
             return;
         }
@@ -325,11 +345,12 @@ where
     }
 
     fn finalize(&mut self) {
-        assert!(self.current_key_count == 0 || self.previous_key == self.max_key);
-        if self.current_key_count > 0
-            && self.spline_points.last().copied().unwrap().0 != self.previous_key
-        {
-            self.add_key_to_spline(self.previous_key, self.previous_position as f64);
+        if let Some(&(last_key, _)) = self.spline_points.last() {
+            let (key, position) = self.previous_point;
+            assert_eq!(key, self.max_key);
+            if key != last_key {
+                self.add_key_to_spline(key, position);
+            }
         }
 
         let num_spline_points = u32::try_from(self.spline_points.len())
@@ -340,6 +361,10 @@ where
     }
 
     /// Construct the RadixSpline from the provided data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any keys were added and the last key differs from the declared maximum.
     #[must_use]
     pub fn build(mut self) -> RadixSpline<K> {
         self.finalize();
@@ -356,13 +381,10 @@ where
     }
 }
 
-fn num_shift_bits<K: Key>(diff: K, radix_bits: u64) -> usize {
+fn num_shift_bits<K: Key>(diff: K, radix_bits: NonZeroU64) -> usize {
     let significant_bits = u64::from(K::zero().count_zeros() - diff.leading_zeros());
-    if significant_bits < radix_bits {
-        0
-    } else {
-        usize::try_from(significant_bits - radix_bits).expect("shift count does not fit in usize")
-    }
+    usize::try_from(significant_bits.saturating_sub(radix_bits.get()))
+        .expect("shift count does not fit in usize")
 }
 
 fn compute_orientation(p1: (f64, f64), p2: (f64, f64)) -> Orientation {
@@ -400,6 +422,106 @@ mod tests {
     use hegel::generators::{self as gs, Generator};
     use std::{format, string::ToString};
 
+    /// There is only one valid slice of an empty dataset, regardless of the query.
+    #[test]
+    fn empty_spline_has_empty_search_ranges() {
+        let spline = RadixSpline::builder(1u64, 3).build();
+        for key in [0, 1, 2, 3, u64::MAX] {
+            assert_eq!(spline.find(key), 0..0);
+        }
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn empty_spline_lookup() {
+        let spline = RadixSpline::builder(1u32, 3).build();
+        assert_eq!(spline.find(kani::any()), 0..0);
+    }
+
+    /// Errors spanning the entire dataset must cover both endpoints and the interior.
+    #[test]
+    fn maximum_error_covers_all_keys() {
+        let mut builder = RadixSpline::builder(0u64, 99);
+        builder.max_error(u64::MAX).add_keys(0..100);
+        let spline = builder.build();
+        for key in [50, 0, 99] {
+            assert_eq!(spline.find(key), 0..100);
+        }
+    }
+
+    /// Independently rounding the two ends can widen the range by one.
+    #[test]
+    fn range_width_near_integer_estimates() {
+        let mut keys = vec![0u64; 54];
+        keys.extend(core::iter::repeat_n(49, 33));
+        keys.push(1000);
+        let mut builder = RadixSpline::builder(0, 1000);
+        builder.add_keys(keys.iter().copied());
+        let range = builder.build().find(49);
+        assert!(keys[range.clone()].contains(&49));
+        assert!(range.len() <= 2 * 32 + 2, "{range:?}");
+    }
+
+    /// Evenly spaced keys can interpolate to just below a whole index.
+    #[test]
+    fn range_width_with_distinct_keys() {
+        let mut builder = RadixSpline::builder(0u32, 196);
+        builder
+            .max_error(1)
+            .add_keys([0, 49, 98, 147, 196].into_iter());
+        let range = builder.build().find(98);
+        assert!(range.contains(&2));
+        assert!(range.len() <= 4, "{range:?}");
+    }
+
+    /// The window must cover the error corridor even at the limits of usize.
+    #[cfg(kani)]
+    #[kani::proof]
+    fn search_range_bounds() {
+        let count = kani::any::<usize>();
+        let position = kani::any::<usize>();
+        let error = kani::any::<usize>();
+        kani::assume(position < count);
+
+        let range = search_range(position, error, count);
+        assert!(range.contains(&position));
+        assert!(range.end <= count);
+        assert!(range.len() as u128 <= 2 * error as u128 + 2);
+
+        let index = kani::any::<usize>();
+        if index < count && index.abs_diff(position) <= error {
+            assert!(range.contains(&index));
+        }
+    }
+
+    /// Repeating the maximum must leave earlier keys searchable.
+    #[test]
+    fn repeated_maximum() {
+        let keys: Vec<u64> = (0..10).chain(core::iter::repeat_n(10, 100)).collect();
+        let mut builder = RadixSpline::builder(0, 10);
+        builder.add_keys(keys.iter().copied());
+        let spline = builder.build();
+        for key in 0..=10 {
+            assert!(keys[spline.find(key)].contains(&key), "key {key}");
+        }
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn repeated_maximum_preserves_interior_key() {
+        let repeats = kani::any::<u8>();
+        kani::assume(repeats <= 8);
+        let mut builder = RadixSpline::builder(0u32, 2);
+        builder.max_error(1).add_keys(0..=2);
+        for _ in 0..repeats {
+            builder.add_key(2);
+        }
+        let spline = builder.build();
+        assert!(spline.find(1).contains(&1));
+    }
+
     #[test]
     fn basic_behavioural() {
         let mut builder = RadixSpline::builder(0u64, 1000u64);
@@ -421,6 +543,24 @@ mod tests {
         assert!(spline.find(50).contains(&50));
     }
 
+    // Compare a search within the window to the whole sorted slice. Any
+    // occurrence is valid, even when a run is longer than the entire window.
+    fn check_lookups<K: Key>(spline: &RadixSpline<K>, data: &[K], error: u64, probe: K) {
+        let distinct = data.chunk_by(|a, b| a == b).map(|run| run[0]);
+        for key in distinct.chain([probe, K::zero(), K::max_value()]) {
+            let range = spline.find(key);
+            assert!(
+                range.len() as u128 <= 2 * u128::from(error) + 2,
+                "{key:?}: {range:?}"
+            );
+            assert_eq!(
+                data[range.clone()].binary_search(&key).is_ok(),
+                data.binary_search(&key).is_ok(),
+                "{key:?}: {range:?}",
+            );
+        }
+    }
+
     #[hegel::test]
     fn construct_spline(tc: TestCase) {
         let mut data = tc.draw(
@@ -438,11 +578,13 @@ mod tests {
         let max = data[data.len() - 1];
 
         let mut builder = RadixSpline::builder(min, max);
+        let error = tc.draw(gs::integers().min_value(5).max_value(30));
+        let bits = tc.draw(gs::integers().max_value(25).min_value(8));
         builder
-            .max_error(tc.draw(gs::integers().min_value(5).max_value(30)))
-            .radix_bits(tc.draw(gs::integers().max_value(25).min_value(8)));
+            .max_error(error)
+            .radix_bits(NonZeroU64::new(bits).expect("generated width is at least 8"));
         builder.add_keys(data.iter().copied());
-        let _spline = builder.build();
+        check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
     }
 
     #[hegel::test]
@@ -458,20 +600,82 @@ mod tests {
 
         let mut builder = RadixSpline::builder(min, max);
         builder.add_keys(data.iter().copied());
-        let spline = builder.build();
+        check_lookups(&builder.build(), &data, 32, tc.draw(gs::integers()));
+    }
 
-        let search_for = tc.draw(gs::sampled_from(&data));
+    /// Draw run lengths independently of key spacing so large jumps in rank
+    /// are common even for sparse, full-width keys.
+    fn check_duplicate_runs<K>(tc: TestCase)
+    where
+        K: Key + gs::Integer + Into<u64> + From<u8> + Send + Sync,
+    {
+        let mut runs = tc.draw(
+            gs::vecs(gs::tuples2(
+                gs::integers::<K>(),
+                gs::integers::<usize>().min_value(1).max_value(128),
+            ))
+            .min_size(2),
+        );
+        runs.sort_unstable_by_key(|&(key, _)| key);
+        let min = runs[0].0;
+        let max = runs[runs.len() - 1].0;
+        tc.assume(min != max);
+        let data: Vec<_> = runs
+            .into_iter()
+            .flat_map(|(key, len)| core::iter::repeat_n(key, len))
+            .collect();
 
-        let range = spline.find(search_for);
-        let max_width = 2 * spline.max_error as usize + 2;
-        assert!(range.len() <= max_width);
-        for i in range {
-            assert!(data[i] <= search_for);
-            if data[i] == search_for {
-                return;
-            }
+        let error = tc.draw(hegel::one_of!(
+            gs::integers::<K>(),
+            gs::integers::<K>().max_value(64u8.into()),
+            gs::sampled_from(&[K::zero(), K::one(), K::MAX]),
+        ));
+        let bits = tc.draw(gs::integers().min_value(1).max_value(12));
+        let split = tc.draw(gs::integers().max_value(data.len()));
+        let mut builder = RadixSplineBuilder::new(min, max);
+        builder
+            .radix_bits(NonZeroU64::new(bits).expect("generated width is at least 1"))
+            .max_error(error)
+            .add_keys(data[..split].iter().copied());
+        for &key in &data[split..] {
+            builder.add_key(key);
         }
-        panic!("Didn't find element");
+        check_lookups(
+            &builder.build(),
+            &data,
+            error.into(),
+            tc.draw(gs::integers()),
+        );
+    }
+
+    #[hegel::test]
+    fn duplicate_runs_u32(tc: TestCase) {
+        check_duplicate_runs::<u32>(tc);
+    }
+
+    #[hegel::test]
+    fn duplicate_runs_u64(tc: TestCase) {
+        check_duplicate_runs::<u64>(tc);
+    }
+
+    /// A constant stride puts the exact interpolation on integer boundaries,
+    /// where a rounding error can change the width of an unclipped window.
+    #[hegel::test]
+    fn evenly_spaced_keys(tc: TestCase) {
+        let last = tc.draw(gs::integers::<u64>().min_value(4).max_value(256));
+        let stride = tc.draw(
+            gs::integers::<u64>()
+                .min_value(1)
+                .max_value(u64::MAX / last),
+        );
+        let data: Vec<_> = (0..=last).map(|i| i * stride).collect();
+        let error = tc.draw(gs::integers().max_value(last / 2 - 1));
+        let mut builder = RadixSpline::builder(0, last * stride);
+        builder
+            .radix_bits(NonZeroU64::MIN)
+            .max_error(error)
+            .add_keys(data.iter().copied());
+        check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
     }
 
     #[hegel::test]
@@ -508,7 +712,7 @@ mod tests {
         ];
         let mut builder = RadixSpline::builder(1u64, 279u64);
         builder.max_error(3);
-        builder.radix_bits(4);
+        builder.radix_bits(NonZeroU64::new(4).expect("four bits is nonzero"));
         builder.add_keys(data.iter().copied());
         let spline = builder.build();
 
@@ -542,13 +746,9 @@ mod tests {
     #[cfg(kani)]
     #[kani::proof]
     fn shift_bits_valid() {
-        let diff: u64 = kani::any();
-        let radix_bits: u64 = kani::any();
-        kani::assume(diff > 0);
-        kani::assume(radix_bits > 0);
-        kani::assume(radix_bits <= 64);
-
-        num_shift_bits(diff, radix_bits);
+        let radix_bits: NonZeroU64 = kani::any();
+        assert!(num_shift_bits(kani::any::<u32>(), radix_bits) < u32::BITS as usize);
+        assert!(num_shift_bits(kani::any::<u64>(), radix_bits) < u64::BITS as usize);
     }
 
     #[cfg(kani)]

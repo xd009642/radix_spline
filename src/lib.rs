@@ -43,6 +43,11 @@ where
     K: Key,
 {
     /// Start building the RadixSpline given the minimum and maximum key values for the dataset.
+    /// Keys may repeat, but the dataset must have at least two distinct keys.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `min_key >= max_key`.
     pub fn builder(min_key: K, max_key: K) -> RadixSplineBuilder<K> {
         RadixSplineBuilder::new(min_key, max_key)
     }
@@ -140,7 +145,11 @@ impl<K> RadixSplineBuilder<K>
 where
     K: Key,
 {
-    /// Create a new builder.
+    /// Create a builder with the first and last keys of the sorted dataset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `min_key >= max_key`.
     pub fn new(min_key: K, max_key: K) -> Self {
         assert!(min_key < max_key);
         let radix_bits = 18;
@@ -166,7 +175,7 @@ where
         }
     }
 
-    /// Change the max error corridor for the spline.
+    /// Change the max error corridor for the spline. The default is 32.
     ///
     /// # Panics
     ///
@@ -201,9 +210,9 @@ where
     ///
     /// # Panics
     ///
-    /// The follow constraints must be met for each key or the builder will panic:
+    /// The following constraints must be met for each key or the builder will panic:
     ///
-    /// 1. Data must be sorted in ascending order
+    /// 1. Keys must be in non-decreasing order, including across calls
     /// 2. No element must be less than the minimum key value
     /// 3. No element must be greater than the maximum key value
     pub fn add_keys(&mut self, it: impl Iterator<Item = K>) -> &mut Self {
@@ -217,9 +226,9 @@ where
     ///
     /// # Panics
     ///
-    /// The follow constraints must be met or the builder will panic:
+    /// The following constraints must be met or the builder will panic:
     ///
-    /// 1. Data must be sorted in ascending order
+    /// 1. The key must be greater than or equal to the previous key
     /// 2. No element must be less than the minimum key value
     /// 3. No element must be greater than the maximum key value
     pub fn add_key(&mut self, key: K) -> &mut Self {
@@ -347,6 +356,10 @@ where
     }
 
     /// Construct the RadixSpline from the provided data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any keys were added and the last key differs from the declared maximum.
     #[must_use]
     pub fn build(mut self) -> RadixSpline<K> {
         self.finalize();

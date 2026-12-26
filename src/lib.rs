@@ -110,8 +110,7 @@ pub struct RadixSplineBuilder<Key> {
     shift_bits: usize,
     max_error: f64,
 
-    previous_key: Key,
-    previous_position: u64,
+    // Each distinct key is fitted at its first occurrence, including the final endpoint.
     previous_point: (Key, f64),
     previous_prefix: usize,
 
@@ -139,7 +138,7 @@ where
         Self {
             min_key,
             max_key,
-            previous_key: min_key,
+            previous_point: (min_key, 0.0),
             previous_prefix: 0,
             radix_bits,
             shift_bits,
@@ -150,8 +149,6 @@ where
             distinct_key_count: 0,
             upper_limit: (K::zero(), 0.0),
             lower_limit: (K::zero(), 0.0),
-            previous_point: (K::zero(), 0.0),
-            previous_position: 0,
         }
     }
 
@@ -214,15 +211,10 @@ where
     pub fn add_key(&mut self, key: K) -> &mut Self {
         assert!(key >= self.min_key);
         assert!(key <= self.max_key);
-        assert!(key >= self.previous_key);
+        assert!(key >= self.previous_point.0);
 
-        let position = self.current_key_count;
-
-        self.maybe_add_key_to_spline(key, position as f64);
-
-        self.previous_key = key;
+        self.maybe_add_key_to_spline(key, self.current_key_count as f64);
         self.current_key_count += 1;
-        self.previous_position = position as u64;
 
         self
     }
@@ -235,7 +227,7 @@ where
             self.previous_point = (key, position);
             return;
         }
-        if key == self.previous_key {
+        if key == self.previous_point.0 {
             // Nothing to do, the key is the same on the curve
             return;
         }
@@ -325,11 +317,12 @@ where
     }
 
     fn finalize(&mut self) {
-        assert!(self.current_key_count == 0 || self.previous_key == self.max_key);
-        if self.current_key_count > 0
-            && self.spline_points.last().copied().unwrap().0 != self.previous_key
-        {
-            self.add_key_to_spline(self.previous_key, self.previous_position as f64);
+        if let Some(&(last_key, _)) = self.spline_points.last() {
+            let (key, position) = self.previous_point;
+            assert_eq!(key, self.max_key);
+            if key != last_key {
+                self.add_key_to_spline(key, position);
+            }
         }
 
         let num_spline_points = u32::try_from(self.spline_points.len())
@@ -399,6 +392,33 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators::{self as gs, Generator};
     use std::{format, string::ToString};
+
+    /// Repeating the maximum must leave earlier keys searchable.
+    #[test]
+    fn repeated_maximum() {
+        let keys: Vec<u64> = (0..10).chain(core::iter::repeat_n(10, 100)).collect();
+        let mut builder = RadixSpline::builder(0, 10);
+        builder.add_keys(keys.iter().copied());
+        let spline = builder.build();
+        for key in 0..=10 {
+            assert!(keys[spline.find(key)].contains(&key), "key {key}");
+        }
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn repeated_maximum_preserves_interior_key() {
+        let repeats = kani::any::<u8>();
+        kani::assume(repeats <= 8);
+        let mut builder = RadixSpline::builder(0u32, 2);
+        builder.max_error(1).add_keys(0..=2);
+        for _ in 0..repeats {
+            builder.add_key(2);
+        }
+        let spline = builder.build();
+        assert!(spline.find(1).contains(&1));
+    }
 
     #[test]
     fn basic_behavioural() {

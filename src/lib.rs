@@ -43,7 +43,8 @@ where
     K: Key,
 {
     /// Start building the RadixSpline given the minimum and maximum key values for the dataset.
-    /// Keys may repeat, but the dataset must have at least two distinct keys.
+    /// For nonempty input, the first and last keys must match the supplied bounds.
+    /// Keys may repeat.
     ///
     /// # Panics
     ///
@@ -100,7 +101,12 @@ where
 
     /// Returns a search range of at most `2 * max_error + 2` indices.
     /// If the key is present, the range contains at least one occurrence.
+    /// An empty spline returns `0..0` for every key.
     pub fn find(&self, key: K) -> Range<usize> {
+        if self.current_key_count == 0 {
+            return 0..0;
+        }
+
         // Round once. Adding and subtracting the error in floating point can
         // round opposite ends of the same interval in different directions.
         search_range(
@@ -145,7 +151,7 @@ impl<K> RadixSplineBuilder<K>
 where
     K: Key,
 {
-    /// Create a builder with the first and last keys of the sorted dataset.
+    /// Equivalent to [`RadixSpline::builder`].
     ///
     /// # Panics
     ///
@@ -419,6 +425,23 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators::{self as gs, Generator};
     use std::{format, string::ToString};
+
+    /// There is only one valid slice of an empty dataset, regardless of the query.
+    #[test]
+    fn empty_spline_has_empty_search_ranges() {
+        let spline = RadixSpline::builder(1u64, 3).build();
+        for key in [0, 1, 2, 3, u64::MAX] {
+            assert_eq!(spline.find(key), 0..0);
+        }
+    }
+
+    #[cfg(kani)]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn empty_spline_lookup() {
+        let spline = RadixSpline::builder(1u32, 3).build();
+        assert_eq!(spline.find(kani::any()), 0..0);
+    }
 
     /// Errors spanning the entire dataset must cover both endpoints and the interior.
     #[test]

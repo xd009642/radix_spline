@@ -93,13 +93,27 @@ where
         }
     }
 
-    /// Given a point output a range which contains that value.
+    /// Returns a search range of at most `2 * max_error + 2` indices.
+    /// If the key is present, the range contains at least one occurrence.
     pub fn find(&self, key: K) -> Range<usize> {
-        let est_pos = self.estimated_position(key);
-        let begin = (est_pos - self.max_error).max(0.0) as usize;
-        let end = ((est_pos + self.max_error) as usize + 2).min(self.current_key_count);
-        begin..end
+        // Round once. Adding and subtracting the error in floating point can
+        // round opposite ends of the same interval in different directions.
+        search_range(
+            self.estimated_position(key) as usize,
+            self.max_error as usize,
+            self.current_key_count,
+        )
     }
+}
+
+fn search_range(position: usize, max_error: usize, key_count: usize) -> Range<usize> {
+    let begin = position.saturating_sub(max_error);
+    // The end is exclusive and the estimate was rounded down.
+    let end = position
+        .saturating_add(max_error)
+        .saturating_add(2)
+        .min(key_count);
+    begin..end
 }
 
 /// Fluent builder API for the `RadixSpline`.
@@ -392,6 +406,62 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators::{self as gs, Generator};
     use std::{format, string::ToString};
+
+    /// Errors spanning the entire dataset must cover both endpoints and the interior.
+    #[test]
+    fn maximum_error_covers_all_keys() {
+        let mut builder = RadixSpline::builder(0u64, 99);
+        builder.max_error(u64::MAX).add_keys(0..100);
+        let spline = builder.build();
+        for key in [50, 0, 99] {
+            assert_eq!(spline.find(key), 0..100);
+        }
+    }
+
+    /// Independently rounding the two ends can widen the range by one.
+    #[test]
+    fn range_width_near_integer_estimates() {
+        let mut keys = vec![0u64; 54];
+        keys.extend(core::iter::repeat_n(49, 33));
+        keys.push(1000);
+        let mut builder = RadixSpline::builder(0, 1000);
+        builder.add_keys(keys.iter().copied());
+        let range = builder.build().find(49);
+        assert!(keys[range.clone()].contains(&49));
+        assert!(range.len() <= 2 * 32 + 2, "{range:?}");
+    }
+
+    /// Evenly spaced keys can interpolate to just below a whole index.
+    #[test]
+    fn range_width_with_distinct_keys() {
+        let mut builder = RadixSpline::builder(0u32, 196);
+        builder
+            .max_error(1)
+            .add_keys([0, 49, 98, 147, 196].into_iter());
+        let range = builder.build().find(98);
+        assert!(range.contains(&2));
+        assert!(range.len() <= 4, "{range:?}");
+    }
+
+    /// The window must cover the error corridor even at the limits of usize.
+    #[cfg(kani)]
+    #[kani::proof]
+    fn search_range_bounds() {
+        let count = kani::any::<usize>();
+        let position = kani::any::<usize>();
+        let error = kani::any::<usize>();
+        kani::assume(position < count);
+
+        let range = search_range(position, error, count);
+        assert!(range.contains(&position));
+        assert!(range.end <= count);
+        assert!(range.len() as u128 <= 2 * error as u128 + 2);
+
+        let index = kani::any::<usize>();
+        if index < count && index.abs_diff(position) <= error {
+            assert!(range.contains(&index));
+        }
+    }
 
     /// Repeating the maximum must leave earlier keys searchable.
     #[test]

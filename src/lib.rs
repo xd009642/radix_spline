@@ -511,6 +511,24 @@ mod tests {
         assert!(spline.find(50).contains(&50));
     }
 
+    // Compare a search within the window to the whole sorted slice. Any
+    // occurrence is valid, even when a run is longer than the entire window.
+    fn check_lookups<K: Key>(spline: &RadixSpline<K>, data: &[K], error: u64, probe: K) {
+        let distinct = data.chunk_by(|a, b| a == b).map(|run| run[0]);
+        for key in distinct.chain([probe, K::zero(), K::max_value()]) {
+            let range = spline.find(key);
+            assert!(
+                range.len() as u128 <= 2 * u128::from(error) + 2,
+                "{key:?}: {range:?}"
+            );
+            assert_eq!(
+                data[range.clone()].binary_search(&key).is_ok(),
+                data.binary_search(&key).is_ok(),
+                "{key:?}: {range:?}",
+            );
+        }
+    }
+
     #[hegel::test]
     fn construct_spline(tc: TestCase) {
         let mut data = tc.draw(
@@ -528,11 +546,12 @@ mod tests {
         let max = data[data.len() - 1];
 
         let mut builder = RadixSpline::builder(min, max);
+        let error = tc.draw(gs::integers().min_value(5).max_value(30));
         builder
-            .max_error(tc.draw(gs::integers().min_value(5).max_value(30)))
+            .max_error(error)
             .radix_bits(tc.draw(gs::integers().max_value(25).min_value(8)));
         builder.add_keys(data.iter().copied());
-        let _spline = builder.build();
+        check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
     }
 
     #[hegel::test]
@@ -548,20 +567,82 @@ mod tests {
 
         let mut builder = RadixSpline::builder(min, max);
         builder.add_keys(data.iter().copied());
-        let spline = builder.build();
+        check_lookups(&builder.build(), &data, 32, tc.draw(gs::integers()));
+    }
 
-        let search_for = tc.draw(gs::sampled_from(&data));
+    /// Draw run lengths independently of key spacing so large jumps in rank
+    /// are common even for sparse, full-width keys.
+    fn check_duplicate_runs<K>(tc: TestCase)
+    where
+        K: Key + gs::Integer + Into<u64> + From<u8> + Send + Sync,
+    {
+        let mut runs = tc.draw(
+            gs::vecs(gs::tuples2(
+                gs::integers::<K>(),
+                gs::integers::<usize>().min_value(1).max_value(128),
+            ))
+            .min_size(2),
+        );
+        runs.sort_unstable_by_key(|&(key, _)| key);
+        let min = runs[0].0;
+        let max = runs[runs.len() - 1].0;
+        tc.assume(min != max);
+        let data: Vec<_> = runs
+            .into_iter()
+            .flat_map(|(key, len)| core::iter::repeat_n(key, len))
+            .collect();
 
-        let range = spline.find(search_for);
-        let max_width = 2 * spline.max_error as usize + 2;
-        assert!(range.len() <= max_width);
-        for i in range {
-            assert!(data[i] <= search_for);
-            if data[i] == search_for {
-                return;
-            }
+        let error = tc.draw(hegel::one_of!(
+            gs::integers::<K>(),
+            gs::integers::<K>().max_value(64u8.into()),
+            gs::sampled_from(&[K::zero(), K::one(), K::MAX]),
+        ));
+        let bits = tc.draw(gs::integers().min_value(1).max_value(12));
+        let split = tc.draw(gs::integers().max_value(data.len()));
+        let mut builder = RadixSplineBuilder::new(min, max);
+        builder
+            .radix_bits(bits)
+            .max_error(error)
+            .add_keys(data[..split].iter().copied());
+        for &key in &data[split..] {
+            builder.add_key(key);
         }
-        panic!("Didn't find element");
+        check_lookups(
+            &builder.build(),
+            &data,
+            error.into(),
+            tc.draw(gs::integers()),
+        );
+    }
+
+    #[hegel::test]
+    fn duplicate_runs_u32(tc: TestCase) {
+        check_duplicate_runs::<u32>(tc);
+    }
+
+    #[hegel::test]
+    fn duplicate_runs_u64(tc: TestCase) {
+        check_duplicate_runs::<u64>(tc);
+    }
+
+    /// A constant stride puts the exact interpolation on integer boundaries,
+    /// where a rounding error can change the width of an unclipped window.
+    #[hegel::test]
+    fn evenly_spaced_keys(tc: TestCase) {
+        let last = tc.draw(gs::integers::<u64>().min_value(4).max_value(256));
+        let stride = tc.draw(
+            gs::integers::<u64>()
+                .min_value(1)
+                .max_value(u64::MAX / last),
+        );
+        let data: Vec<_> = (0..=last).map(|i| i * stride).collect();
+        let error = tc.draw(gs::integers().max_value(last / 2 - 1));
+        let mut builder = RadixSpline::builder(0, last * stride);
+        builder
+            .radix_bits(1)
+            .max_error(error)
+            .add_keys(data.iter().copied());
+        check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
     }
 
     #[hegel::test]

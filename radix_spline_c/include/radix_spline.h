@@ -16,8 +16,8 @@ typedef struct {
   size_t stop;
 } RadixSplineSearchBound;
 
-/* Both builders require sorted keys and return NULL for a null pointer
-   or fewer than two distinct keys. */
+/* Both builders require sorted keys and return NULL for a null pointer,
+   fewer than two distinct keys, or zero radix_bits. */
 RadixSplineU32 *radix_spline_u32_build(const uint32_t *keys,
                                        size_t key_count,
                                        uint64_t radix_bits,

@@ -9,6 +9,7 @@ extern crate std;
 use alloc::boxed::Box;
 use alloc::{vec, vec::Vec};
 use core::fmt::Debug;
+use core::num::NonZeroU64;
 use core::ops::Range;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -131,7 +132,6 @@ fn search_range(position: usize, max_error: usize, key_count: usize) -> Range<us
 pub struct RadixSplineBuilder<Key> {
     min_key: Key,
     max_key: Key,
-    radix_bits: u64,
     shift_bits: usize,
     max_error: f64,
 
@@ -158,7 +158,7 @@ where
     /// Panics if `min_key >= max_key`.
     pub fn new(min_key: K, max_key: K) -> Self {
         assert!(min_key < max_key);
-        let radix_bits = 18;
+        let radix_bits = NonZeroU64::new(18).expect("default radix width is nonzero");
         let shift_bits = num_shift_bits(max_key - min_key, radix_bits);
         let radix_table_capacity = ((max_key - min_key) >> shift_bits)
             .to_usize()
@@ -169,7 +169,6 @@ where
             max_key,
             previous_point: (min_key, 0.0),
             previous_prefix: 0,
-            radix_bits,
             shift_bits,
             max_error: 32.0,
             radix_table: vec![0; radix_table_capacity],
@@ -194,16 +193,16 @@ where
         self
     }
 
-    /// Number of bits to use for keys in the radix table.
+    /// Number of bits to use for keys in the radix table. The default is 18.
+    /// A zero width would require shifting a full-width key by its entire bit width.
     ///
     /// # Panics
     ///
     /// This value cannot be changed after data has started to be input into the spline.
-    pub fn radix_bits(&mut self, radix_bits: u64) -> &mut Self {
+    pub fn radix_bits(&mut self, radix_bits: NonZeroU64) -> &mut Self {
         if self.current_key_count > 0 {
             panic!("Cannot change radix key after construction has started");
         }
-        self.radix_bits = radix_bits;
         self.shift_bits = num_shift_bits(self.max_key - self.min_key, radix_bits);
         let radix_table_capacity = ((self.max_key - self.min_key) >> self.shift_bits)
             .to_usize()
@@ -382,13 +381,10 @@ where
     }
 }
 
-fn num_shift_bits<K: Key>(diff: K, radix_bits: u64) -> usize {
+fn num_shift_bits<K: Key>(diff: K, radix_bits: NonZeroU64) -> usize {
     let significant_bits = u64::from(K::zero().count_zeros() - diff.leading_zeros());
-    if significant_bits < radix_bits {
-        0
-    } else {
-        usize::try_from(significant_bits - radix_bits).expect("shift count does not fit in usize")
-    }
+    usize::try_from(significant_bits.saturating_sub(radix_bits.get()))
+        .expect("shift count does not fit in usize")
 }
 
 fn compute_orientation(p1: (f64, f64), p2: (f64, f64)) -> Orientation {
@@ -583,9 +579,10 @@ mod tests {
 
         let mut builder = RadixSpline::builder(min, max);
         let error = tc.draw(gs::integers().min_value(5).max_value(30));
+        let bits = tc.draw(gs::integers().max_value(25).min_value(8));
         builder
             .max_error(error)
-            .radix_bits(tc.draw(gs::integers().max_value(25).min_value(8)));
+            .radix_bits(NonZeroU64::new(bits).expect("generated width is at least 8"));
         builder.add_keys(data.iter().copied());
         check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
     }
@@ -637,7 +634,7 @@ mod tests {
         let split = tc.draw(gs::integers().max_value(data.len()));
         let mut builder = RadixSplineBuilder::new(min, max);
         builder
-            .radix_bits(bits)
+            .radix_bits(NonZeroU64::new(bits).expect("generated width is at least 1"))
             .max_error(error)
             .add_keys(data[..split].iter().copied());
         for &key in &data[split..] {
@@ -675,7 +672,7 @@ mod tests {
         let error = tc.draw(gs::integers().max_value(last / 2 - 1));
         let mut builder = RadixSpline::builder(0, last * stride);
         builder
-            .radix_bits(1)
+            .radix_bits(NonZeroU64::MIN)
             .max_error(error)
             .add_keys(data.iter().copied());
         check_lookups(&builder.build(), &data, error, tc.draw(gs::integers()));
@@ -715,7 +712,7 @@ mod tests {
         ];
         let mut builder = RadixSpline::builder(1u64, 279u64);
         builder.max_error(3);
-        builder.radix_bits(4);
+        builder.radix_bits(NonZeroU64::new(4).expect("four bits is nonzero"));
         builder.add_keys(data.iter().copied());
         let spline = builder.build();
 
@@ -749,13 +746,9 @@ mod tests {
     #[cfg(kani)]
     #[kani::proof]
     fn shift_bits_valid() {
-        let diff: u64 = kani::any();
-        let radix_bits: u64 = kani::any();
-        kani::assume(diff > 0);
-        kani::assume(radix_bits > 0);
-        kani::assume(radix_bits <= 64);
-
-        num_shift_bits(diff, radix_bits);
+        let radix_bits: NonZeroU64 = kani::any();
+        assert!(num_shift_bits(kani::any::<u32>(), radix_bits) < u32::BITS as usize);
+        assert!(num_shift_bits(kani::any::<u64>(), radix_bits) < u64::BITS as usize);
     }
 
     #[cfg(kani)]

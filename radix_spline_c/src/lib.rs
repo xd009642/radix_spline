@@ -1,4 +1,5 @@
 use radix_spline::RadixSpline;
+use std::num::NonZeroU64;
 
 #[repr(C)]
 pub struct RadixSplineSearchBound {
@@ -32,8 +33,8 @@ pub unsafe extern "C" fn radix_spline_u64_find(
     }
 }
 
-/// Builds an index over a sorted array of keys. Returns null for a null pointer
-/// or fewer than two distinct keys.
+/// Builds an index over a sorted array of keys. Returns null for a null pointer,
+/// fewer than two distinct keys, or zero radix bits.
 ///
 /// # Safety
 ///
@@ -45,6 +46,9 @@ pub unsafe extern "C" fn radix_spline_u64_build(
     radix_bits: u64,
     max_error: u64,
 ) -> *mut RadixSplineU64 {
+    let Some(radix_bits) = NonZeroU64::new(radix_bits) else {
+        return std::ptr::null_mut();
+    };
     if keys.is_null() || key_count < 2 {
         return std::ptr::null_mut();
     }
@@ -120,8 +124,8 @@ pub unsafe extern "C" fn radix_spline_u32_find(
     }
 }
 
-/// Builds an index over a sorted array of keys. Returns null for a null pointer
-/// or fewer than two distinct keys.
+/// Builds an index over a sorted array of keys. Returns null for a null pointer,
+/// fewer than two distinct keys, or zero radix bits.
 ///
 /// # Safety
 ///
@@ -133,6 +137,9 @@ pub unsafe extern "C" fn radix_spline_u32_build(
     radix_bits: u64,
     max_error: u32,
 ) -> *mut RadixSplineU32 {
+    let Some(radix_bits) = NonZeroU64::new(radix_bits) else {
+        return std::ptr::null_mut();
+    };
     if keys.is_null() || key_count < 2 {
         return std::ptr::null_mut();
     }
@@ -185,6 +192,18 @@ pub unsafe extern "C" fn radix_spline_u32_destroy(spline: *mut RadixSplineU32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zero radix bits would shift a full-width key by its entire bit width.
+    #[test]
+    fn build_rejects_zero_radix_bits() {
+        let keys32 = [0, u32::MAX];
+        let keys64 = [0, u64::MAX];
+        // SAFETY: Both arrays remain readable for the duration of the calls.
+        unsafe {
+            assert!(radix_spline_u32_build(keys32.as_ptr(), keys32.len(), 0, 32).is_null());
+            assert!(radix_spline_u64_build(keys64.as_ptr(), keys64.len(), 0, 32).is_null());
+        }
+    }
 
     /// Sorted arrays need two distinct keys. Repetition alone is valid.
     #[test]
